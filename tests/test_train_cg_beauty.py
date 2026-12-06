@@ -98,7 +98,10 @@ def make_data(cg_value=160, video_value=200):
     return data
 
 
-def build_pipe(additional_cond_num=len(CONDITIONS), enable_projection=False):
+CONDITION_COUNT = len(CONDITIONS)
+
+
+def build_pipe(additional_cond_num=CONDITION_COUNT, enable_projection=False):
     pipe = WanVideoPipeline(device="cpu", torch_dtype=torch.float32)
     pipe.model_name = "Wan2.2-TI2V-5B"
     pipe.no_clip = True

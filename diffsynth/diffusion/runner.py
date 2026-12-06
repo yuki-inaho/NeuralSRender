@@ -1,8 +1,10 @@
+# Modified to accept an optional optimizer factory in the TensorBoard training loop.
 import os, json, torch, importlib
 from tqdm import tqdm
 from accelerate import Accelerator
 from .training_module import DiffusionTrainingModule
 from .logger import ModelLogger, TensorboardLogger
+from .optimizer_factory import build_optimizer
 from diffsynth.core import OffloadTrainingManager
 
 def safe_collate_fn(batch):
@@ -185,6 +187,7 @@ def launch_training_task_with_tensorboard(
     save_steps: int = None,
     num_epochs: int = 1,
     args = None,
+    optimizer_factory = None,
 ):
     if args is not None:
         learning_rate = args.learning_rate
@@ -193,11 +196,21 @@ def launch_training_task_with_tensorboard(
         save_steps = args.save_steps
         num_epochs = args.num_epochs
     
-    optimizer = torch.optim.AdamW(model.trainable_modules(), lr=learning_rate, weight_decay=weight_decay)
-    scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer)
+    optimizer, scheduler = build_optimizer(
+        model,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        optimizer_factory=optimizer_factory,
+    )
     dataloader = torch.utils.data.DataLoader(dataset, shuffle=True, collate_fn=safe_collate_fn, num_workers=num_workers)
     
     model, optimizer, dataloader, scheduler = accelerator.prepare(model, optimizer, dataloader, scheduler)
+
+    # Accelerate's optimizer wrapper (and mode-aware optimizers) expose
+    # train()/eval(); plain torch optimizers do not.
+    optimizer_train = getattr(optimizer, "train", None)
+    if callable(optimizer_train):
+        optimizer_train()
 
     lr_info = f"[Info] lr={learning_rate}"
         # -----------------------------
@@ -244,7 +257,8 @@ def launch_training_task_with_tensorboard(
                         "Train/LR": optimizer.param_groups[0]['lr']
                     }
                     model_logger.on_step_end(accelerator, model, save_steps, logs)
-                    scheduler.step()
+                    if scheduler is not None:
+                        scheduler.step()
             except (OSError, IOError) as e:
                 print(f"Batch {batch_idx} skipped due to IO error: {e}")
                 continue

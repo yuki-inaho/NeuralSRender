@@ -1,3 +1,4 @@
+# Modified to support configurable TensorBoard output and writer shutdown.
 import os, torch
 from accelerate import Accelerator
 from torch.utils.tensorboard import SummaryWriter
@@ -136,7 +137,7 @@ class ModelLogger:
 
 
 class TensorboardLogger(ModelLogger):
-    def __init__(self, output_path, log_steps=10, log_dir=None, remove_prefix_in_ckpt=None, state_dict_converter=lambda x: x):
+    def __init__(self, output_path, log_steps=10, log_dir=None, remove_prefix_in_ckpt=None, state_dict_converter=lambda x: x, flush_secs=None):
 
         super().__init__(output_path, remove_prefix_in_ckpt, state_dict_converter)
         
@@ -144,11 +145,19 @@ class TensorboardLogger(ModelLogger):
         self.log_dir = log_dir if log_dir else os.path.join(output_path, "logs")
         self.writer = None  # 延迟初始化，确保只在主进程开启
         self.log_steps = log_steps
+        self.flush_secs = flush_secs
 
     def _init_writer(self, accelerator: Accelerator):
         if accelerator.is_main_process and self.writer is None:
             os.makedirs(self.log_dir, exist_ok=True)
-            self.writer = SummaryWriter(self.log_dir)
+            writer_kwargs = {}
+            if self.flush_secs is not None:
+                writer_kwargs["flush_secs"] = self.flush_secs
+            self.writer = SummaryWriter(self.log_dir, **writer_kwargs)
+
+    def flush(self):
+        if self.writer is not None:
+            self.writer.flush()
 
     def log_scalars(self, accelerator: Accelerator, scalars: dict, step=None):
 
@@ -181,6 +190,14 @@ class TensorboardLogger(ModelLogger):
         if logs is not None and self.num_steps % self.log_steps == 0:
             self.log_scalars(accelerator, logs)
 
-    def close(self, accelerator: Accelerator):
-        if accelerator.is_main_process and self.writer:
+    def on_training_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None):
+        super().on_training_end(accelerator, model, save_steps)
+        self.close(accelerator)
+
+    def close(self, accelerator: Accelerator = None):
+        if accelerator is not None and not accelerator.is_main_process:
+            return
+        if self.writer is not None:
+            self.writer.flush()
             self.writer.close()
+            self.writer = None

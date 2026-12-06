@@ -1,4 +1,4 @@
-# Modified to accept an optional optimizer factory in the TensorBoard training loop.
+# Modified to support optimizer factories and log successful optimizer updates.
 import os, json, torch, importlib
 from tqdm import tqdm
 from accelerate import Accelerator
@@ -241,28 +241,57 @@ def launch_training_task_with_tensorboard(
         assert total_params == optimizer_params, "❌ Missing parameters in optimizer!"
     
 
-    for epoch_id in range(num_epochs):
-        for batch_idx, data in enumerate(tqdm(dataloader)):
-            try:
-                with accelerator.accumulate(model):
-                    optimizer.zero_grad()
-                    if dataset.load_from_cache:
-                        loss = model({}, inputs=data)
-                    else:
-                        loss = model(data)
-                    accelerator.backward(loss)
-                    optimizer.step()
-                    logs = {
-                        "Train/Loss": loss.detach().item(),  # detach 防止显存泄漏
-                        "Train/LR": optimizer.param_groups[0]['lr']
-                    }
-                    model_logger.on_step_end(accelerator, model, save_steps, logs)
-                    if scheduler is not None:
-                        scheduler.step()
-            except (OSError, IOError) as e:
-                print(f"Batch {batch_idx} skipped due to IO error: {e}")
-                continue
+    window_loss = 0.0
+    window_count = 0
+    try:
+        for epoch_id in range(num_epochs):
+            for batch_idx, data in enumerate(tqdm(dataloader)):
+                try:
+                    with accelerator.accumulate(model):
+                        if dataset.load_from_cache:
+                            loss = model({}, inputs=data)
+                        else:
+                            loss = model(data)
+                        accelerator.backward(loss)
+                        optimizer.step()
 
-        if save_steps is None:
-            model_logger.on_epoch_end(accelerator, model, epoch_id)
-    model_logger.on_training_end(accelerator, model, save_steps)
+                        # Advance the logger only at a gradient-synchronisation
+                        # boundary and only when mixed precision did not skip the
+                        # optimizer update.  The loss is averaged over that
+                        # accumulation window so the value belongs to the update.
+                        window_loss += loss.detach().item()
+                        window_count += 1
+                        if getattr(accelerator, "sync_gradients", True):
+                            optimizer_step_was_skipped = bool(
+                                getattr(accelerator, "optimizer_step_was_skipped", False)
+                            )
+                            if optimizer_step_was_skipped or window_count == 0:
+                                window_loss = 0.0
+                                window_count = 0
+                            else:
+                                logs = {
+                                    "Train/Loss": window_loss / window_count,
+                                    "Train/LR": optimizer.param_groups[0]["lr"],
+                                }
+                                model_logger.on_step_end(
+                                    accelerator, model, save_steps, logs
+                                )
+                                window_loss = 0.0
+                                window_count = 0
+                                if scheduler is not None:
+                                    scheduler.step()
+                        # Accelerate makes this a no-op on non-boundary
+                        # microbatches and clears the accumulated gradients only
+                        # after a completed or skipped optimizer step.
+                        optimizer.zero_grad()
+                except (OSError, IOError) as e:
+                    print(f"Batch {batch_idx} skipped due to IO error: {e}")
+                    continue
+
+            if save_steps is None:
+                model_logger.on_epoch_end(accelerator, model, epoch_id)
+        model_logger.on_training_end(accelerator, model, save_steps)
+    finally:
+        close = getattr(model_logger, "close", None)
+        if callable(close):
+            close(accelerator)

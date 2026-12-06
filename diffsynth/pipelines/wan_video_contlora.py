@@ -41,6 +41,41 @@ from ..models.wav2vec import WanS2VAudioEncoder
 from ..models.longcat_video_dit import LongCatVideoTransformer3DModel
 
 
+CG_BEAUTY_INPUT_NAME = "cg_beauty"
+CG_BEAUTY_PROJECTION_NAME = "cg_beauty_projection"
+CG_BEAUTY_REQUIRED_CONDITIONS = (
+    "basecolor_video",
+    "depth_video",
+    "normal_video",
+    "metallic_video",
+    "roughness_video",
+)
+_CG_BEAUTY_TEACHER_INPUTS = ("input_video", "input_image", "end_image")
+
+
+def _cg_beauty_enabled_by_config(additional_model_configs):
+    """Read the single explicit construction switch for the F-RGB projection."""
+    return bool((additional_model_configs or {}).get("enable_cg_beauty", False))
+
+
+def _validate_cg_beauty_clip(name, clip, num_frames, height, width, require_rgb=False):
+    if not isinstance(clip, (list, tuple)):
+        raise ValueError(f"{name} must be a list or tuple of PIL images")
+    if len(clip) != num_frames:
+        raise ValueError(
+            f"{name} must contain exactly num_frames={num_frames} frames, got {len(clip)}"
+        )
+    for index, frame in enumerate(clip):
+        if not isinstance(frame, Image.Image):
+            raise ValueError(f"{name}[{index}] must be a PIL image")
+        if tuple(frame.size) != (width, height):
+            raise ValueError(
+                f"{name}[{index}] must be width={width}, height={height}, got {tuple(frame.size)}"
+            )
+        if require_rgb and getattr(frame, "mode", None) != "RGB":
+            raise ValueError(f"{name}[{index}] must be a true RGB PIL image")
+
+
 class WanVideoPipeline(BasePipeline):
 
     def __init__(self, device="cuda", torch_dtype=torch.bfloat16):
@@ -77,6 +112,7 @@ class WanVideoPipeline(BasePipeline):
             WanVideoUnit_VideoEmbedderFused(),
             #WanVideoUnit_FunControl(),
             WanVideoUnit_MulControl(),  # process multi-condition inputs
+            WanVideoUnit_CgBeauty(),  # optional F-RGB CG-beauty residual input
             #WanVideoUnit_FunReference(),
             #WanVideoUnit_FunCameraControl(),
             WanVideoUnit_SpeedControl(),
@@ -165,6 +201,131 @@ class WanVideoPipeline(BasePipeline):
         self.dit_in_dim = new_in_dim
         
         print(f"Successfully replaced patch_embedding. New in_dim: {new_in_dim}")
+
+    @property
+    def cg_beauty_projection(self):
+        """The optional F-RGB residual projection registered on the main DiT."""
+        if self.dit is None:
+            return None
+        return getattr(self.dit, CG_BEAUTY_PROJECTION_NAME, None)
+
+    def _cg_beauty_latent_channels(self):
+        if self.vae is None:
+            raise ValueError("cg_beauty conditioning requires the Wan VAE")
+        z_dim = getattr(getattr(self.vae, "model", None), "z_dim", None)
+        if z_dim is None:
+            z_dim = getattr(self.vae, "z_dim", None)
+        if z_dim is None:
+            z_dim = getattr(self, "vae_out_dim", None)
+        if z_dim is None:
+            raise ValueError("cannot determine the Wan VAE latent channel count")
+        return int(z_dim)
+
+    def enable_cg_beauty_conditioning(self):
+        """Build the optional F-RGB residual projection on the one Wan DiT.
+
+        The projection is a separate bias-free Conv3d applied after
+        ``dit.patchify``.  It keeps ``dit.patch_embedding`` unchanged, so the
+        five G-buffer conditions and the native patch layout stay intact.  A
+        meta-device allocation avoids touching the global RNG, which keeps
+        fixed-seed G and F-RGB runs comparable.  State dictionaries carry the
+        single ``cg_beauty_projection.weight`` tensor alongside the DiT keys.
+        """
+        if self.dit2 is not None:
+            raise ValueError("cg_beauty requires exactly one Wan DiT")
+        if not isinstance(self.dit, WanModel):
+            raise ValueError("cg_beauty requires a Wan DiT")
+        if self.additional_cond_num != len(CG_BEAUTY_REQUIRED_CONDITIONS):
+            raise ValueError(
+                "cg_beauty requires the unchanged five G-buffer conditions "
+                "(additional_cond_num=5)"
+            )
+        projection = self.cg_beauty_projection
+        if projection is None:
+            patch_embedding = self.dit.patch_embedding
+            latent_channels = self._cg_beauty_latent_channels()
+            projection = nn.Conv3d(
+                in_channels=latent_channels,
+                out_channels=patch_embedding.out_channels,
+                kernel_size=patch_embedding.kernel_size,
+                stride=patch_embedding.stride,
+                padding=patch_embedding.padding,
+                bias=False,
+                device="meta",
+                dtype=self.torch_dtype,
+            )
+            projection = projection.to_empty(device=self.device).to(dtype=self.torch_dtype)
+            with torch.no_grad():
+                projection.weight.zero_()
+            setattr(self.dit, CG_BEAUTY_PROJECTION_NAME, projection)
+        patch_embedding = self.dit.patch_embedding
+        expected = (
+            self._cg_beauty_latent_channels(),
+            patch_embedding.out_channels,
+            tuple(patch_embedding.kernel_size),
+            tuple(patch_embedding.stride),
+        )
+        observed = (
+            projection.in_channels,
+            projection.out_channels,
+            tuple(projection.kernel_size),
+            tuple(projection.stride),
+        )
+        if observed != expected:
+            raise ValueError(
+                f"existing cg_beauty projection has shape/kernel {observed}, "
+                f"expected {expected}"
+            )
+        return projection
+
+    def _validate_cg_beauty_inference_args(
+        self,
+        cg_beauty,
+        input_video,
+        input_image,
+        end_image,
+        input_audio,
+        audio_embeds,
+        s2v_pose_video,
+        s2v_pose_latents,
+        motion_video,
+        sliding_window_size,
+        sliding_window_stride,
+    ):
+        if cg_beauty is None:
+            return
+        values = {
+            "input_video": input_video,
+            "input_image": input_image,
+            "end_image": end_image,
+        }
+        teacher = [name for name in _CG_BEAUTY_TEACHER_INPUTS if values[name] is not None]
+        if teacher:
+            raise ValueError(
+                "F-RGB cg_beauty inference must not receive RGB teacher route(s): "
+                + ", ".join(teacher)
+            )
+        lower_routes = {
+            "input_audio": input_audio,
+            "audio_embeds": audio_embeds,
+            "s2v_pose_video": s2v_pose_video,
+            "s2v_pose_latents": s2v_pose_latents,
+            "motion_video": motion_video,
+        }
+        unsupported = [name for name, value in lower_routes.items() if value is not None]
+        if unsupported:
+            raise ValueError(
+                "cg_beauty is not supported with lower model route(s) that would "
+                "bypass the residual: "
+                + ", ".join(unsupported)
+            )
+        if sliding_window_size is not None or sliding_window_stride is not None:
+            raise ValueError(
+                "cg_beauty is not supported with sliding-window inference; "
+                "use the whole-clip path"
+            )
+        if self.dit2 is not None or not isinstance(self.dit, WanModel):
+            raise ValueError("cg_beauty requires exactly one Wan DiT")
 
     def load_lora_and_patch_embedding(
         self,
@@ -342,6 +503,9 @@ class WanVideoPipeline(BasePipeline):
         if pipe.additional_cond_num is not None:
             pipe._modify_patch_embedding(pipe.dit)
 
+        if _cg_beauty_enabled_by_config(additional_model_configs):
+            pipe.enable_cg_beauty_conditioning()
+
         # Unified Sequence Parallel
         if use_usp: pipe.enable_usp()
         
@@ -427,7 +591,25 @@ class WanVideoPipeline(BasePipeline):
         tea_cache_model_id: Optional[str] = "",
         # progress_bar
         progress_bar_cmd=tqdm,
+        # Optional whole-clip F-RGB CG-beauty conditioning
+        cg_beauty: Optional[list[Image.Image]] = None,
     ):
+        self._validate_cg_beauty_inference_args(
+            cg_beauty=cg_beauty,
+            input_video=input_video,
+            input_image=input_image,
+            end_image=end_image,
+            input_audio=input_audio,
+            audio_embeds=audio_embeds,
+            s2v_pose_video=s2v_pose_video,
+            s2v_pose_latents=s2v_pose_latents,
+            motion_video=motion_video,
+            sliding_window_size=sliding_window_size,
+            sliding_window_stride=sliding_window_stride,
+        )
+        if cg_beauty is not None and self.cg_beauty_projection is None:
+            self.enable_cg_beauty_conditioning()
+
         # Scheduler
         self.scheduler.set_timesteps(num_inference_steps, denoising_strength=denoising_strength, shift=sigma_shift)
         
@@ -462,6 +644,7 @@ class WanVideoPipeline(BasePipeline):
             "vap_video": vap_video, 
             # ADD 
             "basecolor_video": basecolor_video, "depth_video": depth_video, "normal_video": normal_video, "metallic_video": metallic_video, "roughness_video": roughness_video,
+            "cg_beauty": cg_beauty,
             "no_clip": self.no_clip, "inject_noise_strenghth": self.inject_noise_strenghth, "replace_first_frame_prob": self.replace_first_frame_prob,
             "drop_all_cond_prob": self.drop_all_cond_prob, "drop_basecolor_cond_prob": self.drop_basecolor_cond_prob, "drop_other_cond_prob": self.drop_other_cond_prob,
         }
@@ -859,8 +1042,111 @@ class WanVideoUnit_MulControl(PipelineUnit):
         else:
             y = control_latents
             return {"clip_feature": None, "y": y}
-    
-        
+
+
+class WanVideoUnit_CgBeauty(PipelineUnit):
+    """Encode the optional F-RGB CG-beauty clip with the frozen Wan VAE.
+
+    The result is a latent aligned to the five G-buffer condition latents.  It
+    is consumed by the separately named residual projection after
+    ``dit.patchify``; it never enters ``dit.patch_embedding``.
+    """
+
+    def __init__(self):
+        super().__init__(
+            input_params=(
+                "cg_beauty", "basecolor_video", "depth_video", "normal_video",
+                "metallic_video", "roughness_video", "num_frames", "height",
+                "width", "tiled", "tile_size", "tile_stride", "latents",
+            ),
+            output_params=("cg_beauty_latents",),
+            onload_model_names=("vae",),
+        )
+
+    def process(
+        self,
+        pipe: WanVideoPipeline,
+        cg_beauty,
+        basecolor_video,
+        depth_video,
+        normal_video,
+        metallic_video,
+        roughness_video,
+        num_frames,
+        height,
+        width,
+        tiled,
+        tile_size,
+        tile_stride,
+        latents,
+    ):
+        if cg_beauty is None:
+            return {}
+
+        projection = pipe.cg_beauty_projection
+        if projection is None:
+            raise ValueError(
+                "cg_beauty was supplied but the F-RGB residual projection is not enabled"
+            )
+
+        conditions = {
+            "basecolor_video": basecolor_video,
+            "depth_video": depth_video,
+            "normal_video": normal_video,
+            "metallic_video": metallic_video,
+            "roughness_video": roughness_video,
+        }
+        missing = [name for name, clip in conditions.items() if clip is None]
+        if missing:
+            raise ValueError(
+                "cg_beauty requires all five unchanged G-buffer conditions; missing: "
+                + ", ".join(missing)
+            )
+
+        _validate_cg_beauty_clip("cg_beauty", cg_beauty, num_frames, height, width, require_rgb=True)
+        for name, clip in conditions.items():
+            _validate_cg_beauty_clip(name, clip, num_frames, height, width)
+
+        if cg_beauty is basecolor_video or (
+            len(cg_beauty) == len(basecolor_video)
+            and all(a is b for a, b in zip(cg_beauty, basecolor_video))
+        ):
+            raise ValueError(
+                "cg_beauty must be an independent CG-beauty clip, not basecolor_video"
+            )
+
+        if latents is None or latents.ndim != 5:
+            raise ValueError("cg_beauty requires the noise/input latent tensor")
+
+        pipe.load_models_to_device(self.onload_model_names)
+        with torch.no_grad():
+            cg_video = pipe.preprocess_video(list(cg_beauty))
+            cg_latents = pipe.vae.encode(
+                cg_video,
+                device=pipe.device,
+                tiled=tiled,
+                tile_size=tile_size,
+                tile_stride=tile_stride,
+            )
+        cg_latents = cg_latents.to(dtype=pipe.torch_dtype, device=pipe.device)
+
+        if cg_latents.ndim != 5:
+            raise ValueError(
+                f"cg_beauty VAE output must be 5D, got shape {tuple(cg_latents.shape)}"
+            )
+        if cg_latents.shape[1] != projection.in_channels:
+            raise ValueError(
+                f"cg_beauty latent channels {cg_latents.shape[1]} do not match "
+                f"projection channels {projection.in_channels}"
+            )
+        if cg_latents.shape[0] != latents.shape[0] or cg_latents.shape[2:] != latents.shape[2:]:
+            raise ValueError(
+                f"cg_beauty latent shape {tuple(cg_latents.shape)} is not aligned with "
+                f"the noise latent shape {tuple(latents.shape)}; check num_frames, "
+                "height, width, and VAE temporal compression"
+            )
+        return {"cg_beauty_latents": cg_latents}
+
 
 class WanVideoUnit_FunReference(PipelineUnit):
     def __init__(self):
@@ -983,7 +1269,7 @@ class WanVideoUnit_TeaCache(PipelineUnit):
 class WanVideoUnit_CfgMerger(PipelineUnit):
     def __init__(self):
         super().__init__(take_over=True)
-        self.concat_tensor_names = ["context", "clip_feature", "y", "reference_latents"]
+        self.concat_tensor_names = ["context", "clip_feature", "y", "reference_latents", "cg_beauty_latents"]
 
     def process(self, pipe: WanVideoPipeline, inputs_shared, inputs_posi, inputs_nega):
         if not inputs_shared["cfg_merge"]:
@@ -1214,6 +1500,43 @@ class TemporalTiler_BCTHW:
 
 
 
+def _apply_cg_beauty_residual(dit, x, cg_beauty_latents):
+    """Add the separately named F-RGB Conv3d residual after dit.patchify."""
+    projection = getattr(dit, CG_BEAUTY_PROJECTION_NAME, None)
+    if projection is None:
+        raise ValueError(
+            "cg_beauty_latents was supplied but dit.cg_beauty_projection is not registered"
+        )
+    if cg_beauty_latents.ndim != 5:
+        raise ValueError(
+            f"cg_beauty_latents must be 5D, got shape {tuple(cg_beauty_latents.shape)}"
+        )
+    if cg_beauty_latents.shape[1] != projection.in_channels:
+        raise ValueError(
+            f"cg_beauty_latents has {cg_beauty_latents.shape[1]} channels but the "
+            f"projection expects {projection.in_channels}"
+        )
+    if cg_beauty_latents.shape[0] == 1 and x.shape[0] > 1:
+        cg_beauty_latents = cg_beauty_latents.expand(x.shape[0], -1, -1, -1, -1)
+    if cg_beauty_latents.shape[0] != x.shape[0]:
+        raise ValueError(
+            f"cg_beauty_latents batch {cg_beauty_latents.shape[0]} does not match "
+            f"the DiT batch {x.shape[0]}"
+        )
+    residual = projection(
+        cg_beauty_latents.to(device=x.device, dtype=projection.weight.dtype)
+    )
+    if residual.shape != x.shape:
+        raise ValueError(
+            f"cg_beauty residual shape {tuple(residual.shape)} does not match "
+            f"dit.patchify output shape {tuple(x.shape)}; the VAE latent must align "
+            "with the noise latent in frames, height, and width"
+        )
+    if residual.dtype != x.dtype:
+        residual = residual.to(dtype=x.dtype)
+    return x + residual
+
+
 def model_fn_wan_video(
     dit: WanModel,
     motion_controller: WanMotionControllerModel = None,
@@ -1225,6 +1548,7 @@ def model_fn_wan_video(
     context: torch.Tensor = None,
     clip_feature: Optional[torch.Tensor] = None,
     y: Optional[torch.Tensor] = None,
+    cg_beauty_latents: Optional[torch.Tensor] = None,
     reference_latents = None,
     first_frame_latents = None,
     vace_context = None,
@@ -1251,6 +1575,17 @@ def model_fn_wan_video(
     fuse_vae_embedding_in_latents: bool = False,
     **kwargs,
 ):
+    if cg_beauty_latents is not None:
+        if sliding_window_size is not None or sliding_window_stride is not None:
+            raise ValueError(
+                "cg_beauty_latents is not supported with sliding-window inference"
+            )
+        if isinstance(dit, LongCatVideoTransformer3DModel):
+            raise ValueError("cg_beauty_latents is not supported with the LongCat video model")
+        if audio_embeds is not None or s2v_pose_latents is not None or motion_latents is not None:
+            raise ValueError(
+                "cg_beauty_latents is not supported with the speech-to-video route"
+            )
     if sliding_window_size is not None and sliding_window_stride is not None:
         model_kwargs = dict(
             dit=dit,
@@ -1352,6 +1687,8 @@ def model_fn_wan_video(
         
     # Camera control
     x = dit.patchify(x, control_camera_latents_input)
+    if cg_beauty_latents is not None:
+        x = _apply_cg_beauty_residual(dit, x, cg_beauty_latents)
     
     # Animate
     if pose_latents is not None and face_pixel_values is not None:

@@ -5,11 +5,136 @@ from numpy import add, save
 import torch, os, argparse, accelerate, warnings
 from diffsynth.core import UnifiedDataset, load_state_dict
 from diffsynth.core.data.operators import LoadVideo, LoadAudio, ImageCropAndResize, ToAbsolutePath
-from diffsynth.pipelines.wan_video_contlora import WanVideoPipeline, ModelConfig
+from diffsynth.pipelines.wan_video_contlora import (
+    CG_BEAUTY_INPUT_NAME,
+    CG_BEAUTY_PROJECTION_NAME,
+    CG_BEAUTY_REQUIRED_CONDITIONS,
+    WanVideoPipeline,
+    ModelConfig,
+)
 from diffsynth.diffusion import *
 from diffsynth.diffusion.runner import launch_training_task_with_tensorboard, launch_data_process_task
 from diffsynth.diffusion.logger import TensorboardLogger
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+_CG_BEAUTY_TRAINABLE_MODEL = f"dit.{CG_BEAUTY_PROJECTION_NAME}"
+_CG_BEAUTY_PROJECTION_WEIGHT = f"{CG_BEAUTY_PROJECTION_NAME}.weight"
+# Native checkpoints may still store the full pipeline wrapper because the CLI
+# used to drop --remove_prefix_in_ckpt.  Only this exact wrapper is normalized;
+# bare published LoRA keys are left untouched.
+_CG_BEAUTY_CHECKPOINT_PREFIX = "pipe.dit."
+_CG_BEAUTY_FORBIDDEN_EXTRA_INPUTS = (
+    # The FlowMatch target is only the input_video lane; these fields either
+    # overwrite it or derive an RGB reference frame from the training target.
+    "input_video",
+    "input_image",
+    "end_image",
+    "reference_image",
+    "vace_reference_image",
+)
+_CG_BEAUTY_LORA_TOKENS = ("lora_A", "lora_B", "lora_down", "lora_up")
+_CG_BEAUTY_ALLOWED_EXTRA_INPUTS = frozenset(
+    CG_BEAUTY_REQUIRED_CONDITIONS + (CG_BEAUTY_INPUT_NAME, "name", "type")
+)
+
+
+def _strip_cg_beauty_checkpoint_prefix(key):
+    if key.startswith(_CG_BEAUTY_CHECKPOINT_PREFIX):
+        return key[len(_CG_BEAUTY_CHECKPOINT_PREFIX):]
+    return key
+
+
+def _normalized_first_frame_prob(enable_cg_beauty, replace_first_frame_prob):
+    """F-RGB cannot use the optional first-frame teacher replacement."""
+    if enable_cg_beauty and replace_first_frame_prob == 0:
+        return None
+    return replace_first_frame_prob
+
+
+def _frames_share_underlying_data(a, b):
+    """Detect reused frame objects/buffers without comparing pixel values."""
+    if a is b:
+        return True
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+        return a.shape == b.shape and a.data_ptr() == b.data_ptr()
+    try:
+        import numpy as np
+        if isinstance(a, np.ndarray) and isinstance(b, np.ndarray):
+            return np.shares_memory(a, b)
+    except Exception:
+        pass
+    image_a = getattr(a, "im", None)
+    image_b = getattr(b, "im", None)
+    return image_a is not None and image_a is image_b
+
+
+def _validate_cg_beauty_training_options(
+    enable_cg_beauty,
+    extra_inputs,
+    replace_first_frame_prob,
+):
+    """Enforce the explicit, independent CG-beauty training contract."""
+    if CG_BEAUTY_INPUT_NAME in extra_inputs and not enable_cg_beauty:
+        raise ValueError(
+            f"`{CG_BEAUTY_INPUT_NAME}` was requested in --extra_inputs; "
+            "pass --enable_cg_beauty to construct the F-RGB projection"
+        )
+    if not enable_cg_beauty:
+        return
+
+    missing = [
+        name for name in CG_BEAUTY_REQUIRED_CONDITIONS if name not in extra_inputs
+    ]
+    if missing:
+        raise ValueError(
+            "F-RGB cg_beauty training requires all five G-buffer conditions; "
+            "missing from --extra_inputs: " + ", ".join(missing)
+        )
+    if CG_BEAUTY_INPUT_NAME not in extra_inputs:
+        raise ValueError(
+            f"F-RGB training requires the independent `{CG_BEAUTY_INPUT_NAME}` "
+            "clip in --extra_inputs; it is never derived from the training target"
+        )
+
+    forbidden = [
+        name for name in _CG_BEAUTY_FORBIDDEN_EXTRA_INPUTS if name in extra_inputs
+    ]
+    if forbidden:
+        raise ValueError(
+            "F-RGB training must not use teacher-derived/teacher-overwriting "
+            "extra inputs: " + ", ".join(forbidden)
+        )
+
+    unexpected = sorted(set(extra_inputs) - _CG_BEAUTY_ALLOWED_EXTRA_INPUTS)
+    if unexpected:
+        raise ValueError(
+            "F-RGB training accepts only the five G-buffer conditions plus "
+            f"`{CG_BEAUTY_INPUT_NAME}` (and optional name/type); unexpected "
+            "extra inputs: " + ", ".join(unexpected)
+        )
+    if replace_first_frame_prob not in (None, 0):
+        raise ValueError(
+            "F-RGB training rejects replace_first_frame_prob because it derives "
+            "a condition from the training target"
+        )
+
+
+def build_additional_model_configs(args, extra_inputs):
+    """Build the single config source consumed by the hosted pipeline loader."""
+    extra_video_inputs = [x for x in extra_inputs if x.endswith("_video")]
+    return {
+        "additional_cond_num": len(extra_video_inputs),
+        "no_clip": args.no_clip,
+        "drop_all_cond_prob": args.drop_all_cond_prob,
+        "drop_basecolor_cond_prob": args.drop_basecolor_cond_prob,
+        "drop_other_cond_prob": args.drop_other_cond_prob,
+        "inject_noise_strenghth": args.inject_noise_strenghth,
+        "replace_first_frame_prob": _normalized_first_frame_prob(
+            args.enable_cg_beauty, args.replace_first_frame_prob
+        ),
+        "enable_cg_beauty": bool(args.enable_cg_beauty),
+    }
 
 
 class WanTrainingModule(DiffusionTrainingModule):
@@ -44,7 +169,38 @@ class WanTrainingModule(DiffusionTrainingModule):
         self.drop_basecolor_cond_prob = additional_model_configs.get("drop_basecolor_cond_prob", None)
         self.drop_other_cond_prob = additional_model_configs.get("drop_other_cond_prob", None)
         self.inject_noise_strenghth = additional_model_configs.get("inject_noise_strenghth", None)
-        self.replace_first_frame_prob = additional_model_configs.get("replace_first_frame_prob", None)
+        self.enable_cg_beauty = bool(additional_model_configs.get("enable_cg_beauty", False))
+        self.replace_first_frame_prob = _normalized_first_frame_prob(
+            self.enable_cg_beauty,
+            additional_model_configs.get("replace_first_frame_prob", None),
+        )
+        self.extra_inputs = extra_inputs.split(",") if extra_inputs is not None else []
+
+        _validate_cg_beauty_training_options(
+            self.enable_cg_beauty,
+            self.extra_inputs,
+            self.replace_first_frame_prob,
+        )
+        if self.enable_cg_beauty:
+            if trainable_models not in (None, "", _CG_BEAUTY_TRAINABLE_MODEL):
+                raise ValueError(
+                    "F-RGB training enables only "
+                    f"`{_CG_BEAUTY_TRAINABLE_MODEL}` plus the active LoRA; "
+                    f"got --trainable_models={trainable_models!r}"
+                )
+            if lora_base_model != "dit":
+                raise ValueError(
+                    "F-RGB training requires --lora_base_model dit so only the "
+                    "active real LoRA is updated alongside the projection"
+                )
+            if preset_lora_path is not None and preset_lora_model != "dit":
+                raise ValueError(
+                    "F-RGB training loads the G1 preset into `dit` only; "
+                    f"got --preset_lora_model={preset_lora_model!r}"
+                )
+        effective_trainable_models = (
+            _CG_BEAUTY_TRAINABLE_MODEL if self.enable_cg_beauty else trainable_models
+        )
 
         # Load models
         model_configs = self.parse_model_configs(model_paths, model_id_with_origin_paths, fp8_models=fp8_models, offload_models=offload_models, device=device)
@@ -52,15 +208,21 @@ class WanTrainingModule(DiffusionTrainingModule):
         audio_processor_config = None
 
         self.pipe = WanVideoPipeline.from_pretrained(torch_dtype=torch.bfloat16, device=device, model_configs=model_configs, tokenizer_config=tokenizer_config, audio_processor_config=audio_processor_config, additional_model_configs=additional_model_configs, redirect_common_files=False)
-        
-        if preset_lora_path is not None:
-            self.pipe.load_lora_and_patch_embedding(self.pipe.dit, preset_lora_path)
 
-        self.pipe = self.split_pipeline_units(task, self.pipe, trainable_models, lora_base_model)
+        if self.enable_cg_beauty and self.pipe.cg_beauty_projection is None:
+            raise ValueError(
+                "F-RGB requested but the hosted pipeline did not construct "
+                f"`{CG_BEAUTY_PROJECTION_NAME}`"
+            )
+
+        # The G1 preset is applied exactly once inside
+        # switch_pipe_to_training_mode, after freezing and before adding the
+        # active LoRA. Loading it here as well would fuse it twice.
+        self.pipe = self.split_pipeline_units(task, self.pipe, effective_trainable_models, lora_base_model)
 
         # Training mode
         self.switch_pipe_to_training_mode(
-            self.pipe, trainable_models,
+            self.pipe, effective_trainable_models,
             lora_base_model, lora_target_modules, lora_rank, lora_checkpoint,
             preset_lora_path, preset_lora_model,
             task=task, additonal_cond_num=self.additonal_cond_num,
@@ -69,7 +231,6 @@ class WanTrainingModule(DiffusionTrainingModule):
         # Store other configs
         self.use_gradient_checkpointing = use_gradient_checkpointing
         self.use_gradient_checkpointing_offload = use_gradient_checkpointing_offload
-        self.extra_inputs = extra_inputs.split(",") if extra_inputs is not None else []
         self.fp8_models = fp8_models
         self.task = task
         self.task_to_loss = {
@@ -88,7 +249,7 @@ class WanTrainingModule(DiffusionTrainingModule):
 
         trainable_params = sum(p.numel() for p in self.pipe.parameters() if p.requires_grad)
 
-        print(f"Trainable models: {trainable_models}")
+        print(f"Trainable models: {effective_trainable_models}")
         print(f"Total Parameters: {total_params}")
         print(f"Trainable Parameters: {trainable_params}")
         print(f"Trainable Ratio: {trainable_params / total_params:.4f}")
@@ -104,18 +265,29 @@ class WanTrainingModule(DiffusionTrainingModule):
         preset_lora_path=None, preset_lora_model=None,
         task="sft", additonal_cond_num=None
     ):
+        if self.enable_cg_beauty:
+            # F-RGB trains the dedicated projection plus the active LoRA only.
+            trainable_models = _CG_BEAUTY_TRAINABLE_MODEL
+
         # Scheduler
         pipe.scheduler.set_timesteps(1000, training=True)
 
         # Freeze untrainable models
         pipe.freeze_except([] if trainable_models is None else trainable_models.split(","))
         
-        # Preset LoRA
+        # Preset LoRA (the one and only G1 application)
         if preset_lora_path is not None:
+            if preset_lora_model is None:
+                raise ValueError("preset_lora_path requires preset_lora_model")
+            preset_target = getattr(pipe, preset_lora_model)
+            if preset_target is None:
+                raise ValueError(
+                    f"preset LoRA target `{preset_lora_model}` is not present in the pipeline"
+                )
             if additonal_cond_num is None:
-                pipe.load_lora(getattr(pipe, preset_lora_model), preset_lora_path)
+                pipe.load_lora(preset_target, preset_lora_path)
             else:
-                pipe.load_lora_and_patch_embedding(getattr(pipe, preset_lora_model), preset_lora_path)
+                pipe.load_lora_and_patch_embedding(preset_target, preset_lora_path)
         
         # FP8
         # FP8 relies on a model-specific memory management scheme.
@@ -133,15 +305,149 @@ class WanTrainingModule(DiffusionTrainingModule):
                 upcast_dtype=pipe.torch_dtype,
             )
             if lora_checkpoint is not None:
-                state_dict = load_state_dict(lora_checkpoint)
-                state_dict = self.mapping_lora_state_dict(state_dict)
-                load_result = model.load_state_dict(state_dict, strict=False)
-                print(f"LoRA checkpoint loaded: {lora_checkpoint}, total {len(state_dict)} keys")
-                if len(load_result[1]) > 0:
-                    print(f"Warning, LoRA key mismatch! Unexpected keys in LoRA checkpoint: {load_result[1]}")
+                if self.enable_cg_beauty:
+                    self._load_cg_beauty_lora_checkpoint(pipe, model, lora_checkpoint)
+                else:
+                    state_dict = load_state_dict(lora_checkpoint)
+                    state_dict = self.mapping_lora_state_dict(state_dict)
+                    load_result = model.load_state_dict(state_dict, strict=False)
+                    print(f"LoRA checkpoint loaded: {lora_checkpoint}, total {len(state_dict)} keys")
+                    if len(load_result[1]) > 0:
+                        print(f"Warning, LoRA key mismatch! Unexpected keys in LoRA checkpoint: {load_result[1]}")
             setattr(pipe, lora_base_model, model)
 
         pipe.activate_module([] if trainable_models is None else trainable_models.split(","))
+        if self.enable_cg_beauty and not task.endswith(":data_process"):
+            self._assert_cg_beauty_trainables(pipe)
+
+
+    @staticmethod
+    def _is_cg_beauty_lora_key(key):
+        return any(token in key for token in _CG_BEAUTY_LORA_TOKENS) or key.endswith(".alpha")
+
+
+    def _load_cg_beauty_lora_checkpoint(self, pipe, model, lora_checkpoint):
+        """Load the G2/F-RGB checkpoint into the active LoRA and projection.
+
+        Adapter-only checkpoints keep the fresh zero projection.  When the
+        checkpoint carries ``cg_beauty_projection.weight`` it is restored only
+        after an exact shape/dtype match; the projection stays zero otherwise.
+        """
+        state_dict = load_state_dict(lora_checkpoint)
+        if not isinstance(state_dict, dict):
+            raise ValueError(
+                f"F-RGB LoRA checkpoint must contain a state dict: {lora_checkpoint}"
+            )
+        normalized = {}
+        for key, value in state_dict.items():
+            normalized[_strip_cg_beauty_checkpoint_prefix(key)] = value
+
+        projection = getattr(model, CG_BEAUTY_PROJECTION_NAME, None)
+        projection_tensor = None
+        lora_state = {}
+        unexpected = []
+        for key, value in normalized.items():
+            if key == _CG_BEAUTY_PROJECTION_WEIGHT:
+                if projection_tensor is not None:
+                    raise ValueError(
+                        f"F-RGB checkpoint contains duplicate `{key}` entries"
+                    )
+                projection_tensor = value
+            elif self._is_cg_beauty_lora_key(key):
+                lora_state[key] = value
+            else:
+                unexpected.append(key)
+        if unexpected:
+            raise ValueError(
+                "F-RGB LoRA checkpoint contains unsupported keys: "
+                + ", ".join(sorted(unexpected)[:8])
+            )
+
+        if projection_tensor is not None:
+            if projection is None:
+                raise ValueError(
+                    "F-RGB checkpoint contains the projection weight but the "
+                    "pipeline has no cg_beauty projection"
+                )
+            reference = projection.weight
+            if not isinstance(projection_tensor, torch.Tensor):
+                raise ValueError("cg_beauty_projection.weight must be a tensor")
+            if tuple(projection_tensor.shape) != tuple(reference.shape):
+                raise ValueError(
+                    "cg_beauty_projection.weight shape mismatch: checkpoint "
+                    f"{tuple(projection_tensor.shape)} vs model {tuple(reference.shape)}"
+                )
+            if projection_tensor.dtype != reference.dtype:
+                raise ValueError(
+                    "cg_beauty_projection.weight dtype mismatch: checkpoint "
+                    f"{projection_tensor.dtype} vs model {reference.dtype}"
+                )
+            if not projection_tensor.is_floating_point():
+                raise ValueError("cg_beauty_projection.weight must be floating point")
+
+        loader = pipe.lora_loader(torch_dtype=pipe.torch_dtype, device=pipe.device)
+        lora = self.mapping_lora_state_dict(loader.convert_state_dict(lora_state))
+        active_lora = {
+            name for name, param in model.named_parameters()
+            if param.requires_grad and ("lora_A" in name or "lora_B" in name)
+        }
+        if not active_lora:
+            raise ValueError("F-RGB checkpoint loading found no active LoRA keys")
+        missing = sorted(active_lora - set(lora))
+        if missing:
+            raise ValueError(
+                f"F-RGB LoRA checkpoint is missing {len(missing)} active LoRA "
+                f"keys, first: {missing[0]}"
+            )
+        unexpected_lora = sorted(set(lora) - set(model.state_dict()))
+        if unexpected_lora:
+            raise ValueError(
+                "F-RGB LoRA checkpoint has LoRA keys that do not match the model: "
+                + ", ".join(unexpected_lora[:8])
+            )
+
+        load_result = model.load_state_dict(lora, strict=False)
+        if load_result[1]:
+            raise ValueError(
+                "F-RGB LoRA checkpoint has unexpected model keys: "
+                + ", ".join(load_result[1][:8])
+            )
+        if projection_tensor is not None:
+            with torch.no_grad():
+                projection.weight.copy_(projection_tensor)
+        print(
+            f"F-RGB LoRA checkpoint loaded: {lora_checkpoint}, "
+            f"{len(lora)} LoRA keys, projection="
+            f"{'restored' if projection_tensor is not None else 'fresh-zero'}"
+        )
+
+
+    def _assert_cg_beauty_trainables(self, pipe):
+        projection_name = f"dit.{_CG_BEAUTY_PROJECTION_WEIGHT}"
+        projection = pipe.cg_beauty_projection
+        if projection is None:
+            raise ValueError("F-RGB training has no cg_beauty projection")
+        if not projection.weight.requires_grad:
+            raise ValueError("F-RGB cg_beauty projection weight is frozen")
+
+        lora_names = []
+        unexpected = []
+        for name, param in pipe.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name == projection_name:
+                continue
+            if ".lora_A." in name or ".lora_B." in name:
+                lora_names.append(name)
+                continue
+            unexpected.append(name)
+        if unexpected:
+            raise ValueError(
+                "F-RGB training must freeze the VAE and base DiT/G1; unexpected "
+                "trainable parameters: " + ", ".join(unexpected[:8])
+            )
+        if not lora_names:
+            raise ValueError("F-RGB training requires an active real LoRA")
 
 
     def parse_extra_inputs(self, data, extra_inputs, inputs_shared):
@@ -186,7 +492,35 @@ class WanTrainingModule(DiffusionTrainingModule):
             "replace_first_frame_prob": self.replace_first_frame_prob,
         }
         inputs_shared = self.parse_extra_inputs(data, self.extra_inputs, inputs_shared)
+        if self.enable_cg_beauty:
+            self._validate_cg_beauty_batch(data, inputs_shared)
         return inputs_shared, inputs_posi, inputs_nega
+
+    def _validate_cg_beauty_batch(self, data, inputs_shared):
+        target = inputs_shared["input_video"]
+        cg_beauty = inputs_shared.get(CG_BEAUTY_INPUT_NAME)
+        if cg_beauty is None:
+            raise ValueError(
+                f"F-RGB training requires data[{CG_BEAUTY_INPUT_NAME!r}]"
+            )
+        if cg_beauty is target or (
+            hasattr(cg_beauty, "__len__")
+            and hasattr(target, "__len__")
+            and len(cg_beauty) == len(target)
+            and all(
+                _frames_share_underlying_data(a, b)
+                for a, b in zip(cg_beauty, target)
+            )
+        ):
+            raise ValueError(
+                f"F-RGB `{CG_BEAUTY_INPUT_NAME}` must be a separate aligned clip; "
+                "it must not reuse the FlowMatch training target"
+            )
+        if len(cg_beauty) != len(target):
+            raise ValueError(
+                f"F-RGB `{CG_BEAUTY_INPUT_NAME}` must align with the training "
+                f"target: {len(cg_beauty)} vs {len(target)} frames"
+            )
     
     def forward(self, data, inputs=None):
         if inputs is None: inputs = self.get_pipeline_inputs(data)
@@ -205,6 +539,7 @@ def add_mulcond_config(parser: argparse.ArgumentParser):
     parser.add_argument("--drop_other_cond_prob", type=float, default=None, help="drop basecolor condition probability for multi-condition training.")
     parser.add_argument("--inject_noise_strenghth", type=float, default=None, help="inject noise strength for multi-condition training.")
     parser.add_argument("--replace_first_frame_prob", type=float, default=None, help="replace first frame probability for multi-condition training.")
+    parser.add_argument("--enable_cg_beauty", action="store_true", help="Enable the optional F-RGB CG-beauty residual projection. Requires --extra_inputs to list the five G-buffer clips plus the independent cg_beauty clip.")
     return parser
 
 def wan_parser():
@@ -252,16 +587,7 @@ if __name__ == "__main__":
     )
 
     extra_inputs = args.extra_inputs.split(",")
-    extra_video_inputs = [x for x in extra_inputs if x.endswith("_video")]
-    additional_model_configs = {
-        "additional_cond_num": len(extra_video_inputs),
-        "no_clip": args.no_clip,
-        "drop_all_cond_prob": args.drop_all_cond_prob,
-        "drop_basecolor_cond_prob": args.drop_basecolor_cond_prob,
-        "drop_other_cond_prob": args.drop_other_cond_prob,
-        "inject_noise_strenghth": args.inject_noise_strenghth,
-        "replace_first_frame_prob": args.replace_first_frame_prob,
-    }
+    additional_model_configs = build_additional_model_configs(args, extra_inputs)
 
     model = WanTrainingModule(
         model_paths=args.model_paths,
@@ -288,6 +614,7 @@ if __name__ == "__main__":
     )
     model_logger = TensorboardLogger(
         args.output_path,
+        remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
     )
     
     launcher_map = {
